@@ -1,0 +1,158 @@
+version: '3.8'
+
+services:
+  # Neo4j Graph Database
+  neo4j:
+    image: neo4j:5.15.0
+    container_name: floating-extractor-neo4j
+    ports:
+      - "7474:7474"  # HTTP
+      - "7687:7687"  # Bolt
+    environment:
+      - NEO4J_AUTH=neo4j/password123
+      - NEO4J_PLUGINS=["apoc"]
+      - NEO4J_dbms_memory_heap_max__size=2G
+      - NEO4J_dbms_memory_pagecache_size=1G
+    volumes:
+      - neo4j_data:/data
+      - neo4j_logs:/logs
+    networks:
+      - floating-extractor-network
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u neo4j -p password123 'RETURN 1'"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis for Queue and Cache
+  redis:
+    image: redis:7.2-alpine
+    container_name: floating-extractor-redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    networks:
+      - floating-extractor-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # PostgreSQL (Optional - for relational data)
+  postgres:
+    image: postgres:16-alpine
+    container_name: floating-extractor-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      - POSTGRES_USER=floating_user
+      - POSTGRES_PASSWORD=floating_pass
+      - POSTGRES_DB=floating_extractor
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - floating-extractor-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U floating_user"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # GitHub Webhook Listener
+  github-listener:
+    build:
+      context: ./github-listener
+      dockerfile: Dockerfile
+    container_name: floating-extractor-github-listener
+    ports:
+      - "3001:3001"
+    environment:
+      - NODE_ENV=development
+      - PORT=3001
+      - REDIS_URL=redis://redis:6379
+      - GITHUB_WEBHOOK_SECRET=${GITHUB_WEBHOOK_SECRET}
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - floating-extractor-network
+    restart: unless-stopped
+
+  # Parser Service
+  parser-service:
+    build:
+      context: ./parser-service
+      dockerfile: Dockerfile
+    container_name: floating-extractor-parser
+    environment:
+      - NODE_ENV=development
+    networks:
+      - floating-extractor-network
+    restart: unless-stopped
+
+  # Dependency Engine
+  dependency-engine:
+    build:
+      context: ./services/dependency-engine
+      dockerfile: Dockerfile
+    container_name: floating-extractor-dependency-engine
+    environment:
+      - NODE_ENV=development
+      - NEO4J_URI=bolt://neo4j:7687
+      - NEO4J_USER=neo4j
+      - NEO4J_PASSWORD=password123
+    depends_on:
+      neo4j:
+        condition: service_healthy
+    networks:
+      - floating-extractor-network
+    restart: unless-stopped
+
+  # Risk Engine
+  risk-engine:
+    build:
+      context: ./ai-core/risk-engine
+      dockerfile: Dockerfile
+    container_name: floating-extractor-risk-engine
+    environment:
+      - NODE_ENV=development
+      - NEO4J_URI=bolt://neo4j:7687
+      - NEO4J_USER=neo4j
+      - NEO4J_PASSWORD=password123
+    depends_on:
+      neo4j:
+        condition: service_healthy
+    networks:
+      - floating-extractor-network
+    restart: unless-stopped
+
+  # AI Assistant UI
+  ai-assistant-ui:
+    build:
+      context: ./ai-assistant-ui
+      dockerfile: Dockerfile
+    container_name: floating-extractor-ui
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=development
+      - NEXT_PUBLIC_API_URL=http://localhost:3001
+      - NEXT_PUBLIC_WS_URL=ws://localhost:3001
+    networks:
+      - floating-extractor-network
+    restart: unless-stopped
+
+volumes:
+  neo4j_data:
+  neo4j_logs:
+  redis_data:
+  postgres_data:
+
+networks:
+  floating-extractor-network:
+    driver: bridge
+
+# Made with Bob
